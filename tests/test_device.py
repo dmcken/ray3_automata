@@ -354,3 +354,114 @@ class TestParseCliInfoStation:
         assert info.serial_number == '1234567890'
         assert info.mac_address == '00:00:00:00:00:00'
         assert info.hw_type == ''  # not present in this input
+
+
+HIDDEN_FAILURE = (
+    "var j9=Wt4_4_0.$('o1x');j9.style.display='none';"
+    "Wt4_4_0.setHtml(j9,'<span id=\"o1y\" class=\"act_warn\">"
+    "The username or password you have entered is incorrect.</span>');"
+)
+
+
+class TestLoginDetection:
+    '''The device pre-renders the rejection message hidden in every
+    full render of the login widget; only a visible one is a failure.'''
+
+    def test_success_page_carrying_hidden_failure_text_is_success(self, requests_mock):
+        requests_mock.get(BASE, text=bootstrap_page())
+        requests_mock.post(BASE, [
+            {'text': response_ack(2)},
+            {'text': response_ack(3, HIDDEN_FAILURE + '<a id="menuanchor__programs" '
+                'onclick="Wt._p_.update(o,\'sPROGRAMS1\',e,true);">Programs</a>')},
+        ])
+        dev = Ray3Device('192.0.2.1')
+        dev.login_http('correct-password', 'admin')
+        assert dev._curr_username == 'admin'
+
+    def test_hidden_failure_text_alone_is_not_wrong_password(self, requests_mock):
+        requests_mock.get(BASE, text=bootstrap_page())
+        requests_mock.post(
+            BASE, [{'text': response_ack(2)}, {'text': response_ack(3, HIDDEN_FAILURE)}],
+        )
+        dev = Ray3Device('192.0.2.1')
+        with pytest.raises(exceptions.DeviceUnavailable):
+            dev.login_http('some-password', 'admin')
+
+    def test_visible_failure_next_to_hidden_copy_is_wrong_password(self, requests_mock):
+        requests_mock.get(BASE, text=bootstrap_page())
+        requests_mock.post(BASE, [
+            {'text': response_ack(2)},
+            {'text': response_ack(3, HIDDEN_FAILURE + "j9.style.display='';<span>"
+                "The username or password you have entered is incorrect.</span>")},
+        ])
+        dev = Ray3Device('192.0.2.1')
+        with pytest.raises(exceptions.WrongPassword):
+            dev.login_http('wrong-password', 'admin')
+
+
+class TestHttpsRedirect:
+    def test_follows_redirect_to_https_for_posts(self, requests_mock):
+        requests_mock.get(BASE, status_code=302, headers={'Location': 'https://192.0.2.1/'})
+        requests_mock.get('https://192.0.2.1/', text=bootstrap_page())
+        posts = requests_mock.post('https://192.0.2.1/', [
+            {'text': response_ack(2)},
+            {'text': response_ack(3, '<a id="menuanchor__programs" '
+                'onclick="Wt._p_.update(o,\'sPROGRAMS1\',e,true);">Programs</a>')},
+        ])
+        dev = Ray3Device('192.0.2.1')
+        dev.login_http('correct-password', 'admin')
+        assert posts.call_count == 2
+        assert 'login_username=admin' in posts.last_request.text
+
+
+def test_session_limit_page_is_device_unavailable(requests_mock):
+    requests_mock.get(BASE, text='<html><body><div>Maximum number of connections reached, '
+                                 'please try again later.</div></body></html>')
+    dev = Ray3Device('192.0.2.1')
+    with pytest.raises(exceptions.DeviceUnavailable, match='session limit'):
+        dev.login_http('any-password', 'admin')
+
+
+class TestBrowserBootstrapAndPlainHtml:
+    def test_login_fetches_bootstrap_script_first(self, requests_mock):
+        get = requests_mock.get(BASE, text=bootstrap_page(wtd='SESSION1', sid=1000))
+        requests_mock.post(BASE, [
+            {'text': response_ack(1002)},
+            {'text': response_ack(1003, '<a id="menuanchor__programs" '
+                'onclick="Wt._p_.update(o,\'sPROGRAMS1\',e,true);">Programs</a>')},
+        ])
+        Ray3Device('192.0.2.1').login_http('correct-password', 'admin')
+        script = [r for r in get.request_history if 'request=script' in r.url]
+        assert len(script) == 1
+        assert 'wtd=SESSION1' in script[0].url and 'sid=1000' in script[0].url
+
+    def test_plain_html_signals_are_found(self):
+        body = (
+            '<li class="item"><button type="submit" name="signal=sMENU1" class="Wt-wrap ">'
+            '<a id="menuanchor__programs" style="margin:0">Programs</a></button></li>'
+            '<button id="logout_button" type="submit" name="signal=sLOGOUT2">Logout</button>'
+        )
+        assert Ray3Device._find_onclick_signal(body, 'menuanchor__programs') == 'sMENU1'
+        assert Ray3Device._find_onclick_signal(body, 'logout_button') == 'sLOGOUT2'
+
+    def test_logout_reports_when_it_cannot_log_out(self):
+        dev = Ray3Device('192.0.2.1')
+        dev._last_page = '<div>no logout control here</div>'
+        assert dev.logout() is False
+
+
+def test_logout_uses_signal_remembered_at_login(requests_mock):
+    requests_mock.get(BASE, text=bootstrap_page(wtd='SESSION1', sid=1000))
+    posts = requests_mock.post(BASE, [
+        {'text': response_ack(1002)},
+        {'text': response_ack(1003, '<a id="menuanchor__programs" '
+            'onclick="Wt._p_.update(o,\'sPROGRAMS1\',e,true);">Programs</a>'
+            '<button id="logout_button" onclick="Wt._p_.update(o,\'sLOGOUT9\',e,true);">'
+            'Logout</button>')},
+        {'text': response_ack(1004)},
+    ])
+    dev = Ray3Device('192.0.2.1')
+    dev.login_http('correct-password', 'admin')
+    dev._last_page = 'a later widget diff without the logout button'
+    assert dev.logout() is True
+    assert 'signal=sLOGOUT9' in posts.last_request.text

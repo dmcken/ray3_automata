@@ -21,7 +21,7 @@ for exactly what's confirmed live versus inferred by analogy.
 ## Install
 
 ```sh
-pip install "ray3_automata @ git+https://github.com/dmcken/ray3_automata.git@v0.1.0"
+pip install "ray3_automata @ git+https://github.com/dmcken/ray3_automata.git@v0.2.2"
 ```
 
 ## Running tests
@@ -44,6 +44,24 @@ dev = ray3_automata.Ray3Device('10.0.0.1')
 dev.login(['current-password', 'old-password'], username='admin')
 print(dev.run_cli('cli_info_link'))
 ```
+
+Always log out. A RAy serves only a few concurrent web sessions; one
+left open blocks everyone, including the web GUI ("Maximum number of
+connections reached") until it expires. `logout()` returns False if it
+couldn't:
+```python
+dev = ray3_automata.Ray3Device('10.0.0.1')
+try:
+    dev.login(['current-password'], username='admin')
+    ...
+finally:
+    dev.logout()
+```
+
+Units configured for HTTPS redirect plain http to https; the session
+follows that redirect automatically (or pass `use_ssl=True`). Some
+firmware has no CLI menu at all - `run_cli()` then raises
+`DeviceUnavailable`.
 
 Pre-auth identification, e.g. before deciding which driver to try
 against an unknown device:

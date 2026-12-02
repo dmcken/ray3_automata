@@ -109,6 +109,7 @@ from __future__ import annotations
 # System imports
 import dataclasses
 import logging
+import random
 import re
 import time
 
@@ -194,6 +195,21 @@ _SESSION_URL_RE = re.compile(r"Wt\._p_\.setSessionUrl\('([^']*wtd=([^&']+)[^']*)
 _LOGIN_FAILED_RE = re.compile(
     r'The username or password you have entered is incorrect\.'
 )
+# Confirmed live (RAy3, HTTPS firmware, 2026-12): every full render of
+# the login widget - the bootstrap script, the page after logout -
+# carries the rejection message pre-rendered in a *hidden* element
+# (`<el>.style.display='none'; ...setHtml(<el>,'<span ...>The username
+# or password ...</span>')`). Only a visible one means a rejected login.
+_LOGIN_FAILED_HIDDEN_RE = re.compile(
+    r"style\.display='none';\s*Wt\d+_\d+_\d+\.setHtml\(\w+,'<span[^>]*>"
+    r'The username or password you have entered is incorrect\.'
+)
+
+
+def _login_rejected(response: str) -> bool:
+    '''True if `response` shows the rejection message *visibly* - i.e.
+    it occurs more often than the hidden pre-rendered copies do.'''
+    return len(_LOGIN_FAILED_RE.findall(response)) > len(_LOGIN_FAILED_HIDDEN_RE.findall(response))
 
 
 def _unescape_js_string(raw: str) -> str:
@@ -369,6 +385,7 @@ class Ray3Device:
         self._page_id = 1
         self._last_page = ''
         self._revealed = set()
+        self._logout_signal = None
 
     def _base_url(self) -> str:
         scheme = 'https' if self._use_ssl else 'http'
@@ -391,6 +408,24 @@ class Ray3Device:
                 requests.exceptions.ConnectTimeout) as exc:
             raise exceptions.DeviceUnavailable from exc
 
+        # Units configured for HTTPS answer plain http with a 302 to
+        # https (confirmed live). requests follows it for this GET, but
+        # would turn every later POST into a body-less GET on the same
+        # redirect - the login fields would never arrive. Follow the
+        # device onto https for the rest of the session.
+        if not self._use_ssl and res.url.startswith('https://'):
+            logger.debug("%s redirected to https; switching scheme", self._mgmt_ip)
+            self._use_ssl = True
+
+        # Confirmed live: once its web session table is full the RAy
+        # serves a bare page with only this message (no title, no login
+        # form) until abandoned sessions expire.
+        if 'Maximum number of connections reached' in res.text:
+            raise exceptions.DeviceUnavailable(
+                f"{self._mgmt_ip}: RAy web session limit reached - wait for old "
+                "sessions to expire (always logout() when done)"
+            )
+
         match = _BOOTSTRAP_RE.search(res.text)
         if match is None:
             raise exceptions.DeviceUnavailable(
@@ -400,6 +435,22 @@ class Ray3Device:
         self._wtd = match.group(1)
         self._ack = int(match.group(2)) + 1
         return res.text
+
+    def _load_script(self) -> None:
+        '''The bootstrap's `request=script` GET - see login_http().'''
+        params = {
+            'wtd': self._wtd, 'sid': str(self._ack - 1), 'webGL': 'false',
+            'scrW': '1920', 'scrH': '1080', 'tz': '0', 'tzS': 'UTC',
+            'htmlHistory': 'true', 'deployPath': '/', 'request': 'script',
+            'rand': str(random.randint(0, 2**31)),
+        }
+        try:
+            self._session.get(
+                self._base_url(), params=params, timeout=self._timeout, verify=self._verify_ssl,
+            )
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.ConnectTimeout) as exc:
+            raise exceptions.DeviceUnavailable from exc
 
     def _post_update(self, signal: str, extra_fields: dict | None = None) -> str:
         '''One request=jsupdate round trip. Updates the tracked ackId
@@ -456,7 +507,21 @@ class Ray3Device:
         '''
         pattern = re.compile(_ONCLICK_SIGNAL_TEMPLATE.format(re.escape(element_id)))
         match = pattern.search(body)
-        return match.group(1) if match else None
+        if match:
+            return match.group(1)
+        # Wt's plain-HTML fallback (confirmed live): the element carries
+        # `name="signal=..."` itself (buttons), or sits directly inside a
+        # submit button that does (menu anchors).
+        eid = re.escape(element_id)
+        for fallback in (
+            rf'id="{eid}"[^>]*\bname="signal=(\w+)"',
+            rf'name="signal=(\w+)"[^>]*\bid="{eid}"',
+            rf'name="signal=(\w+)"[^>]*>\s*<a id="{eid}"',
+        ):
+            match = re.search(fallback, body)
+            if match:
+                return match.group(1)
+        return None
 
     def login_http(self, curr_pw: str, curr_user: str | None = None) -> None:
         '''Login to the device via its web GUI.
@@ -492,6 +557,14 @@ class Ray3Device:
                 f"Could not find the login button's event id on {self._mgmt_ip}'s root page"
             )
 
+        # Confirmed live (RAy3 HTTPS firmware, 2026-12): a browser's
+        # bootstrap JS next fetches `?wtd=..&sid=..&request=script`.
+        # Without it Wt treats the client as JavaScript-less and serves
+        # its plain-HTML fallback (menu items and buttons become
+        # `<button type="submit" name="signal=...">` wrappers instead of
+        # onclick handlers), so make the same request first.
+        self._load_script()
+
         # The initial `signal=load` call the bootstrap JS itself fires
         # before any user interaction - confirmed live as the very
         # first jsupdate of every captured session.
@@ -513,7 +586,10 @@ class Ray3Device:
             },
         )
 
-        if _LOGIN_FAILED_RE.search(response):
+        # Success marker first: the rejection text is also present,
+        # hidden, in ordinary renders of the login widget (see
+        # _LOGIN_FAILED_HIDDEN_RE), so its mere presence proves nothing.
+        if 'menuanchor__programs' not in response and _login_rejected(response):
             raise exceptions.WrongPassword(f"Login to RAy '{self._mgmt_ip}' failed")
         if 'menuanchor__programs' not in response:
             # Neither the confirmed success marker nor the confirmed
@@ -529,6 +605,11 @@ class Ray3Device:
 
         self._curr_username = curr_user
         self._curr_password = curr_pw
+        # Event ids are stable for the life of a Wt session, but the
+        # logout button only appears in this first full render - later
+        # responses are widget diffs. Remember it now so logout() works
+        # wherever the session has navigated to.
+        self._logout_signal = self._find_onclick_signal(response, 'logout_button')
         # The post-login page (confirmed live: a single ~19KB response)
         # already carries the top-level menu, including the
         # 'menuanchor__programs' entry _reveal() starts from - see its
@@ -805,12 +886,18 @@ class Ray3Device:
             },
         )
 
-    def logout(self) -> None:
+    def logout(self) -> bool:
         '''Log out of the device - confirmed live (the captured session
-        ends with exactly this click).'''
-        signal = self._find_onclick_signal(self._last_page, 'logout_button')
+        ends with exactly this click). Returns False (and logs a warning)
+        if no logout button could be found: the RAy only serves a few
+        concurrent web sessions, and one left open blocks everyone else
+        ("Maximum number of connections reached") until it expires.'''
+        signal = (self._logout_signal
+                  or self._find_onclick_signal(self._last_page, 'logout_button'))
         if signal is None:
-            return
+            logger.warning("%s: no logout button found - session left open", self._mgmt_ip)
+            return False
         self._post_update(
             signal, {'focus': 'logout_button', 'tid': 'logout_button', 'type': 'click'},
         )
+        return True

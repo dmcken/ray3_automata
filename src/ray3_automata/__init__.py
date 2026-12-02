@@ -17,7 +17,7 @@ from .device import (
 
 # Versions should comply with PEP 440:
 # https://www.python.org/dev/peps/pep-0440/
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     'KNOWN_CLI_COMMANDS',
